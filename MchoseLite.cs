@@ -9,6 +9,16 @@ using Microsoft.Win32;
 
 namespace MchoseLite {
 
+    // Hand unused pages back to the OS. Nothing else here allocates much, so this is the difference
+    // between "18 MB in Task Manager" and "1 MB", even though the commit charge stays the same.
+    static class Mem {
+        [DllImport("psapi.dll")] static extern bool EmptyWorkingSet(IntPtr h);
+        [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+
+        public static void Trim() {
+            try { EmptyWorkingSet(GetCurrentProcess()); } catch { }
+        }
+    }
     static class Hid {
         [DllImport("hid.dll")] static extern void HidD_GetHidGuid(out Guid guid);
         [DllImport("setupapi.dll", SetLastError = true)] static extern IntPtr SetupDiGetClassDevs(ref Guid guid, IntPtr enumerator, IntPtr hwnd, uint flags);
@@ -135,7 +145,8 @@ namespace MchoseLite {
         [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
         [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
         [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
-
+        [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h, uint cmd);
+        [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
         public static void ConfigureDpi() { try { SetProcessDPIAware(); } catch { } }
 
         int level = -1;
@@ -166,17 +177,31 @@ namespace MchoseLite {
         // window. Re-assert the topmost slot once a second so the glyph survives taskbar interaction.
         public void KeepTop() {
             if (!Visible) return;
+            // GW_HWNDPREV = the window just above us in z-order. Zero means nobody is above us.
+            IntPtr above = GetWindow(Handle, 3);
+            if (above == IntPtr.Zero) return;
+            if (!IsWindowVisible(above)) return;
+            RECT r;
+            if (!GetWindowRect(above, out r)) return;
+            if (r.Right <= Left || r.Left >= Right || r.Bottom <= Top || r.Top >= Bottom) return;
             SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);
         }
         public void Set(int level, bool low, bool charging) {
+            bool changed = this.level != level || this.low != low || this.charging != charging;
             this.level = level; this.low = low; this.charging = charging;
-            Redraw();
-            if (!Visible) Show();
-            Update();
+            if (changed) Redraw();
+            if (!Visible) { Show(); Update(); }
         }
 
         // Painted as the form's own background image: a child control is not reliably composited here.
+        string faceKey;
+
         void Redraw() {
+            // A poll that reports the same level must not allocate a new bitmap ten times a minute.
+            string key = level + "|" + (low ? 1 : 0) + "|" + (charging ? 1 : 0) + "|" + surface.ToArgb()
+                       + "|" + ClientSize.Width + "x" + ClientSize.Height;
+            if (key == faceKey && BackgroundImage != null) return;
+            faceKey = key;
             Image old = BackgroundImage;
             BackColor = surface;
             BackgroundImageLayout = ImageLayout.None;
@@ -225,7 +250,7 @@ namespace MchoseLite {
             if (moved || resample) SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x0003 | 0x0010);
             if (!Visible) Show();
             Redraw();
-            Update();
+            if (moved || resample) Update();
             Tray.Log("shown=" + Visible + " bounds=" + Bounds);
         }
 
@@ -237,14 +262,26 @@ namespace MchoseLite {
                 using (var bmp = new Bitmap(160, 12)) {
                     using (Graphics g = Graphics.FromImage(bmp))
                         g.CopyFromScreen(point.X, point.Y, 0, 0, new Size(160, 12));
-                    int r = 0, gr = 0, b = 0;
-                    for (int y = 0; y < 12; y++)
-                        for (int x = 0; x < 160; x++) {
-                            Color c = bmp.GetPixel(x, y);
-                            r += c.R; gr += c.G; b += c.B;
+                    // Read the pixels in one shot: GetPixel would cost 1920 marshalled GDI+ calls here.
+                    var data = bmp.LockBits(new Rectangle(0, 0, 160, 12),
+                        System.Drawing.Imaging.ImageLockMode.ReadOnly,
+                        System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+                    long r = 0, gr = 0, b = 0;
+                    try {
+                        int stride = data.Stride;
+                        IntPtr start = data.Scan0;
+                        if (stride < 0) start = new IntPtr(start.ToInt64() + (long)stride * 11);
+                        var row = new byte[Math.Abs(stride)];
+                        for (int y = 0; y < 12; y++) {
+                            Marshal.Copy(new IntPtr(start.ToInt64() + (long)y * stride), row, 0, row.Length);
+                            for (int x = 0; x < 160; x++) {
+                                int i = x * 4;
+                                b += row[i]; gr += row[i + 1]; r += row[i + 2];
+                            }
                         }
+                    } finally { bmp.UnlockBits(data); }
                     int n = 160 * 12;
-                    return Color.FromArgb(r / n, gr / n, b / n);
+                    return Color.FromArgb((int)(r / n), (int)(gr / n), (int)(b / n));
                 }
             } catch { return Color.FromArgb(32, 32, 32); }
         }
@@ -389,6 +426,10 @@ namespace MchoseLite {
             overlay.Place(true);
             Log("overlay at " + overlay.Location.X + "," + overlay.Location.Y + " hwnd=0x" + overlay.Handle.ToString("X") + " hc=" + overlay.IsHandleCreated);
             RestoreLast();
+            worker = new Thread(WorkerLoop);
+            worker.IsBackground = true;
+            worker.Name = "mchose-poll";
+            worker.Start();
             timer.Interval = 50;   // first poll almost immediately
             timer.Tick += OnTick;
             topTimer.Interval = 250;
@@ -542,21 +583,32 @@ namespace MchoseLite {
         int busy;
         int lastLevel = -1;
         bool lastLow, lastCharging, haveReading;
+        bool quitting;
+        string lastSaved, iconKey;
+        readonly AutoResetEvent wake = new AutoResetEvent(false);
+        Thread worker;
 
         // The hid round-trip costs up to a second per candidate, so it must never run on the UI thread:
         // a blocked message pump on this machine leaves the compositor showing an old frame.
         void Refresh(object s) {
-            if (System.Threading.Interlocked.Exchange(ref busy, 1) == 1) return;
-            System.Threading.ThreadPool.QueueUserWorkItem(delegate {
+            if (Interlocked.Exchange(ref busy, 1) == 1) return;
+            wake.Set();
+        }
+
+        // One long-lived thread: queueing a work item every poll made the pool spin threads up and down.
+        void WorkerLoop() {
+            while (true) {
+                wake.WaitOne();
+                if (quitting) return;
                 Report r = Poll();
                 try {
                     overlay.BeginInvoke(new MethodInvoker(delegate {
-                        try { Apply(r); } finally { System.Threading.Interlocked.Exchange(ref busy, 0); }
+                        try { Apply(r); } finally { Interlocked.Exchange(ref busy, 0); }
                     }));
                 } catch {
-                    System.Threading.Interlocked.Exchange(ref busy, 0);
+                    Interlocked.Exchange(ref busy, 0);
                 }
-            });
+            }
         }
 
         sealed class Report {
@@ -612,7 +664,10 @@ namespace MchoseLite {
             icon.Text = tip.Length > 62 ? tip.Substring(0, 62) : tip;
             status.Text = tip;
             Log(tip);
-            SaveLast();
+            string stamp = lastLevel + "|" + (lastLow ? 1 : 0) + "|" + (lastCharging ? 1 : 0);
+            if (stamp != lastSaved) { lastSaved = stamp; SaveLast(); }
+            bool menuOpen = icon.ContextMenuStrip != null && icon.ContextMenuStrip.Visible;
+            if (!menuOpen && !FullscreenActive()) Mem.Trim();
         }
 
         static string LastPath { get { return System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "last.txt"); } }
@@ -632,18 +687,25 @@ namespace MchoseLite {
                 lastLevel = lv;
                 lastLow = f.Length > 1 && f[1] == "1";
                 lastCharging = f.Length > 2 && f[2] == "1";
+                lastSaved = lastLevel + "|" + (lastLow ? 1 : 0) + "|" + (lastCharging ? 1 : 0);
                 SetIcon(lastLevel, lastLow, lastCharging);
                 overlay.Set(lastLevel, lastLow, lastCharging);
             } catch { }
         }
         void SetIcon(int level, bool low, bool charging) {
+            string key = level + "|" + (low ? 1 : 0) + "|" + (charging ? 1 : 0);
+            if (key == iconKey && icon.Icon != null) return;
+            iconKey = key;
             Icon old = icon.Icon;
             icon.Icon = Render(level, low, charging);
             if (old != null) old.Dispose();
         }
 
         protected override void ExitThreadCore() {
+            quitting = true;
+            wake.Set();
             timer.Stop();
+            topTimer.Stop();
             icon.Visible = false;
             icon.Dispose();
             overlay.Close();

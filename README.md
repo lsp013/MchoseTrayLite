@@ -23,7 +23,18 @@ MchoseTrayLite.exe --demo 8     # 强制显示 8%（红色）用于看效果，�
 MchoseTrayLite.exe --preview    # 导出图标/面板放大图到 preview\，不常驻
 ```
 
-单文件 exe，27 KB，无依赖（.NET Framework 4.x 自带），工作集约 40 MB 内存，10 秒读一次设备。
+单文件 exe，27 KB，无依赖（.NET Framework 4.x 自带），10 秒读一次设备。
+
+## 内存占用
+
+任务管理器里看到的那一列（工作集）稳定在 **1.2–1.7 MB**，私有提交约 17 MB。这 17 MB 是 .NET Framework 的运行时底子（JIT + WinForms + GDI+），改了也降不下去，想再小只能重写成原生 C++ 或 Rust。做到 1.2 MB 的几个动作：
+
+- 每次刷新后（且右键菜单没打开时）调一次 `EmptyWorkingSet`，把刚用过的页面还给系统；不调的话页面会被留在工作集里，一路爬到 18 MB
+- 电量没变就不重画窗口、不重设托盘图标——之前每 10 秒都新建一张 `Bitmap` 再丢掉
+- 250 ms 的保顶检查先用 `GetWindow(GW_HWNDPREV)` 看自己是不是已经被压住，绝大多数时候直接返回，不再无条件 `SetWindowPos`
+- 底色采样从 1920 次 `GetPixel` 换成一次 `LockBits` + `Marshal.Copy`
+- 轮询用一条常驻后台线程 + `AutoResetEvent`，不再每隔 10 秒往线程池塞一个工作项（线程池会把线程反复起停）
+- 上一次读数只在变化时才写 `last.txt`
 开机启动写到 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的值 `MchoseTrayLite`。
 
 ## 为什么不用现成的
