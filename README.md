@@ -1,4 +1,4 @@
-# MchoseTrayLite
+﻿# MchoseTrayLite
 
 MCHOSE（迈从）无线鼠标电量，常驻显示在 Windows 11 任务栏通知区左侧，形状是一只白色描边的鼠标（26×34）：
 
@@ -83,3 +83,42 @@ C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /codepage:65001 
 ```
 
 （编译前先退出正在运行的实例，否则报 CS0016 文件被占用。）
+## 原生版（C++ / Rust）
+
+任务管理器里那 16 MB 私有内存全在 .NET 运行时里，所以同一个界面又用原生重写了两遍，功能和 C# 版逐项对齐（同样的读数、同样的图标、同样的全屏隐藏与保顶）：
+
+| 版本 | 文件 | 工作集 | 私有提交 | 模块数 | 线程 | 句柄 | 空闲 CPU |
+|---|---|---|---|---|---|---|---|
+| C# (.NET 4.x) | `MchoseTrayLite.exe` 29 KB | 1.4 MB | 16.7 MB | 59 | 11 | 326 | 2.4 s/min |
+| C++ (MSVC, /MT) | `MchoseNative.exe` 190 KB | 1.09 MB | 1.84 MB | 34 | 6 | 150 | 0.16 s/min |
+| Rust (stable, opt-level=z) | `MchoseNativeRs.exe` 168 KB | **0.40 MB** | **1.61 MB** | 30 | 5 | 131 | 0.16 s/min |
+
+三个版本可以同时存在，互不干扰（窗口位置会重叠，留一个就好）。原生版的配置文件与 C# 版同名（`last.txt`、`diagnostic.log`、注册表值 `MchoseTrayLite`），所以从 C# 版换过去时，开机启动项不用重设——但记得把旧的那条换成新 exe 的路径。
+
+### 原生版是怎么把工作集压到 0.4 MB 的
+
+1. **换掉 SetupAPI 枚举**：`SetupDiGetClassDevs` 会连带加载 `DEVOBJ.dll` / `WINTRUST.dll` / `CRYPT32.dll` / `MSASN1.dll`（还给 `windows.storage.dll` 递了话）。改用 `cfgmgr32` 的 `CM_Get_Device_Interface_ListW` 拿到同一份 HID 接口列表，少 4 个模块。
+2. **画面缓存**：GDI+ 抗锯齿一次 26×34 大概 2–3 ms，而 250 ms 一次的保顶检查并不需要重画。把画好的帧留在 `CreateCompatibleBitmap` 的 DIB 里，`WM_PAINT` 只做一次 `BitBlt`，只在电量或采样底色变化时重建。
+3. **每次刷新后 `EmptyWorkingSet`**：把刚用过的页面还给系统。不调的话工作集停在 8–9 MB（一次 HID 查询 + 一次 GDI+ 绘制摸过的页面都在里面），调完掉到 0.4 MB 且不反弹。
+4. **Rust 用 `-C opt-level=z -C lto=fat -C codegen-units=1 -C panic=abort -C strip=symbols`**，别加 `+crt-static`（静态 CRT 会把工作集顶到 9.6 MB，因为私有页没法被系统回收）。
+5. 定时器只在必要时干活：电量没变就不重画、不重设托盘图标、不写 `last.txt`。
+
+### 原生版编译
+
+```
+:: C++
+call "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"
+cl /nologo /utf-8 /std:c++17 /O1 /MT /EHsc Native.cpp /link /SUBSYSTEM:WINDOWS ^
+   /OUT:MchoseNative.exe /OPT:REF /OPT:ICF setupapi.lib hid.lib shell32.lib gdiplus.lib shlwapi.lib advapi32.lib psapi.lib
+
+:: Rust（源码在 rust\src\main.rs，单文件、手写 FFI，不依赖 windows crate）
+rustc --edition 2021 -C opt-level=z -C lto=fat -C codegen-units=1 -C panic=abort -C strip=symbols ^
+   rust\src\main.rs -o MchoseNativeRs.exe
+```
+
+原生版没有 `--preview`（图标直接画在屏幕上，用 `--demo N` 看不同电量即可）；`--autostart` 可用来切换开机启动。
+
+## 踩坑补充
+
+- **全屏检测不能只看窗口矩形**：最大化窗口的矩形同样会溢出显示器，Windows 10 的「最大化」会把边框藏到屏幕外。判据要加上 `IsZoomed(fg)` 排除最大化、`GetWindowLongW(fg, GWL_STYLE) & WS_CAPTION` 排除带标题栏的窗口——否则一进桌面就把图标藏起来，用户看到的是「又不显示了」。
+- 早前那个「点任务栏就消失」也是同一类问题：explorer 点击时会把任务栏提回 topmost 带最上层，而同色窗口被压住就等于隐形。
