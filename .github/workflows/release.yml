@@ -1,0 +1,20 @@
+name: Windows release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the tray utility
+        shell: cmd
+        run: build_rs.bat
+      - name: Publish the executable
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create $env:GITHUB_REF_NAME MchoseNativeRs.exe --verify-tag --title $env:GITHUB_REF_NAME --notes "Windows x64 tray battery monitor for MCHOSE mice, with a custom application icon."

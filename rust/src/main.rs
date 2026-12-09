@@ -1,4 +1,4 @@
-﻿// MchoseNativeRs — Rust port of MchoseTrayLite. Same gauge, no runtime behind it:
+// MchoseNativeRs — Rust port of MchoseTrayLite. Same gauge, no runtime behind it:
 // one Win32 window, one NOTIFYICON, GDI+ for the antialiased shape, std for file IO.
 #![windows_subsystem = "windows"]
 #![allow(non_snake_case, non_camel_case_types, clippy::missing_safety_doc)]
@@ -31,20 +31,31 @@ const ID_I60: usize = 113;
 const ID_DOCK: usize = 120;
 const ID_AUTO: usize = 121;
 const ID_EXIT: usize = 122;
-const OW: i32 = 26;
-const OH: i32 = 34;
+const ID_ICON_ONLY: usize = 123;
+const OW: i32 = 22;
+const OH: i32 = 30;
+// Width reserved on the right of the tray band for the clock (plus its padding); kept so the gauge
+// never lands on top of the time.
+const CLOCK_W: i32 = 84;
 
 const WS_POPUP: u32 = 0x8000_0000;
 const WS_EX_TOPMOST: u32 = 0x8;
 const WS_EX_TOOLWINDOW: u32 = 0x80;
 const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
+const WS_EX_LAYERED: u32 = 0x0008_0000;
+const LWA_COLORKEY: u32 = 0x1;
+// Pure magenta is never produced by the taskbar or by the white/red/green gauge ink, so it is a
+// safe colour key. Must match the background fill in draw_mouse().
+const KEY: u32 = 0x00FF_00FF;
 const SW_HIDE: i32 = 0;
 const SWP_NOSIZE: u32 = 0x1;
 const SWP_NOMOVE: u32 = 0x2;
 const SWP_NOACTIVATE: u32 = 0x10;
 const SWP_SHOWWINDOW: u32 = 0x40;
+const SW_SHOW: i32 = 5;
 const HWND_TOPMOST: HWND = -1isize as HWND;
 const GW_HWNDPREV: u32 = 3;
+const GW_HWNDNEXT: u32 = 2;
 const MONITOR_DEFAULTTONEAREST: u32 = 2;
 const MF_STRING: u32 = 0;
 const MF_SEPARATOR: u32 = 0x800;
@@ -61,6 +72,7 @@ const NIM_SETVERSION: u32 = 4;
 const NIF_MESSAGE: u32 = 1;
 const NIF_ICON: u32 = 2;
 const NIF_TIP: u32 = 4;
+const NIF_SHOWTIP: u32 = 0x80;
 const NOTIFYICON_VERSION_4: u32 = 4;
 const FILE_SHARE_READ: u32 = 1;
 const FILE_SHARE_WRITE: u32 = 2;
@@ -69,6 +81,7 @@ const INVALID_HANDLE_VALUE: HANDLE = -1isize as HANDLE;
 const SPI_GETWORKAREA: u32 = 0x30;
 const SM_CXSCREEN: i32 = 0;
 const SM_CYSCREEN: i32 = 1;
+const SM_CXSMICON: i32 = 49;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -144,10 +157,13 @@ struct APP {
     surface: u32,
     interval: u32,
     icon: HICON,
-    icon_key: String,
+    retired: Vec<HICON>,
+    icon_key: Option<(i32, bool, bool)>,
     tip: String,
     last_log: String,
     menu_open: bool,
+    icon_only: bool,
+    taskbar_created: u32,
 }
 
 static BUSY: AtomicBool = AtomicBool::new(false);
@@ -163,10 +179,15 @@ extern "system" {
     fn DefWindowProcW(h: HWND, m: u32, w: usize, l: isize) -> isize;
     fn DestroyWindow(h: HWND) -> BOOL;
     fn ShowWindow(h: HWND, cmd: i32) -> BOOL;
+    fn UpdateWindow(h: HWND) -> BOOL;
+    fn RegisterWindowMessageW(name: *const u16) -> u32;
+    fn GetLastError() -> u32;
     fn IsWindowVisible(h: HWND) -> BOOL;
     fn GetWindow(h: HWND, cmd: u32) -> HWND;
+    fn GetTopWindow(h: HWND) -> HWND;
     fn GetWindowRect(h: HWND, r: *mut RECT) -> BOOL;
     fn SetWindowPos(h: HWND, after: HWND, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> BOOL;
+    fn SetLayeredWindowAttributes(h: HWND, key: u32, alpha: u8, flags: u32) -> BOOL;
     fn InvalidateRect(h: HWND, r: *const RECT, erase: BOOL) -> BOOL;
     fn BeginPaint(h: HWND, ps: *mut PAINTSTRUCT) -> HDC;
     fn EndPaint(h: HWND, ps: *const PAINTSTRUCT) -> BOOL;
@@ -251,14 +272,14 @@ extern "system" {
     fn GdipSetSmoothingMode(g: *mut c_void, m: i32) -> i32;
     fn GdipSetPixelOffsetMode(g: *mut c_void, m: i32) -> i32;
     fn GdipCreateSolidFill(argb: u32, b: *mut *mut c_void) -> i32;
-    fn GdipCreateLineBrush(p1: *const GPF, p2: *const GPF, c1: u32, c2: u32, wrap: i32, b: *mut *mut c_void) -> i32;
     fn GdipDeleteBrush(b: *mut c_void) -> i32;
-    fn GdipFillRectangleI(g: *mut c_void, b: *mut c_void, x: i32, y: i32, w: i32, h: i32) -> i32;
     fn GdipFillRectangle(g: *mut c_void, b: *mut c_void, x: f32, y: f32, w: f32, h: f32) -> i32;
     fn GdipCreatePath(mode: i32, p: *mut *mut c_void) -> i32;
     fn GdipAddPathArc(p: *mut c_void, x: f32, y: f32, w: f32, h: f32, start: f32, sweep: f32) -> i32;
     fn GdipClosePathFigure(p: *mut c_void) -> i32;
     fn GdipDeletePath(p: *mut c_void) -> i32;
+fn GdipFillPath(g: *mut c_void, b: *mut c_void, p: *mut c_void) -> i32;
+fn GdipAddPathRectangle(p: *mut c_void, x: f32, y: f32, w: f32, h: f32) -> i32;
     fn GdipSetClipPath(g: *mut c_void, p: *mut c_void, mode: i32) -> i32;
     fn GdipResetClip(g: *mut c_void) -> i32;
     fn GdipDrawPath(g: *mut c_void, pen: *mut c_void, p: *mut c_void) -> i32;
@@ -269,12 +290,13 @@ extern "system" {
     fn GdipGetImageGraphicsContext(img: *mut c_void, g: *mut *mut c_void) -> i32;
     fn GdipCreateHICONFromBitmap(bmp: *mut c_void, icon: *mut HICON) -> i32;
     fn GdipDisposeImage(img: *mut c_void) -> i32;
+fn GdipDrawImageRectI(g: *mut c_void, img: *mut c_void, x: i32, y: i32, w: i32, h: i32) -> i32;
+fn GdipSetInterpolationMode(g: *mut c_void, mode: i32) -> i32;
+fn GdipSaveImageToFile(img: *mut c_void, file: *const u16, clsid: *const GUID, params: *const c_void) -> i32;
     fn GdipGraphicsClear(g: *mut c_void, argb: u32) -> i32;
 }
 #[repr(C)]
 struct GpStartupInput { version: u32, callback: *const c_void, suppress_bg: BOOL, suppress_ext: BOOL }
-#[repr(C)]
-struct GPF { x: f32, y: f32 }
 
 #[link(name = "advapi32")]
 extern "system" {
@@ -288,6 +310,7 @@ extern "system" {
 // ---------------------------------------------------------------- helpers
 
 fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() }
+
 
 unsafe fn exe_dir() -> String {
     let mut b = [0u16; 260];
@@ -318,7 +341,7 @@ unsafe fn restore(a: &mut APP) {
     if f.len() < 3 { return; }
     let Ok(lv) = f[0].parse::<i32>() else { return };
     if !(0..=100).contains(&lv) { return; }
-    a.level = lv; a.low = f[1] == "1"; a.charging = f[2] == "1"; a.have = true;
+    a.level = lv; a.low = level_is_low(lv); a.charging = f[2] == "1"; a.have = true;
 }
 
 // ---------------------------------------------------------------- HID
@@ -394,7 +417,7 @@ unsafe fn query(t: &TARGET) -> READING {
         let linked = d[8] & 8 != 0;
         CloseHandle(h);
         return READING {
-            ok: true, level: d[9] as i32, low: d[9] <= 20, charging: chg == 1 || chg == 2,
+            ok: true, level: d[9] as i32, low: level_is_low(d[9] as i32), charging: chg == 1 || chg == 2,
             name: String::from_utf16_lossy(&t.name[..t.name.len() - 1]),
             mode: match mode { 0 => "USB".into(), 1 => "2.4G".into(), 2 => "蓝牙".into(), m => format!("模式{}", m) },
             state: if !linked { "未连接".into() } else if chg == 1 { "充电中".into() } else if chg == 2 { "充满".into() } else { "电池供电".into() },
@@ -409,7 +432,7 @@ unsafe fn poll(a: &mut APP) -> READING {
     if DEMO.load(Ordering::SeqCst) {
         let lv = DEMO_LEVEL.load(Ordering::SeqCst);
         return READING {
-            ok: true, level: lv, low: lv <= 20, charging: false,
+            ok: true, level: lv, low: level_is_low(lv), charging: false,
             name: "演示".into(), mode: "演示".into(), state: "电池供电".into(), error: String::new(),
         };
     }
@@ -438,115 +461,151 @@ const UNIT_PIXEL: i32 = 2;
 const FORMAT_32BPP_ARGB: i32 = 0x0026200A;
 
 fn argb(r: u8, g: u8, b: u8) -> u32 { 0xFF00_0000 | ((r as u32) << 16) | ((g as u32) << 8) | b as u32 }
+fn level_is_low(level: i32) -> bool { (0..=30).contains(&level) }
+
 fn unpack(c: u32) -> (u8, u8, u8) { (((c >> 16) & 0xFF) as u8, ((c >> 8) & 0xFF) as u8, (c & 0xFF) as u8) }
 
-unsafe fn body_path(w: f32, h: f32, pad: f32) -> *mut c_void {
+unsafe fn body_path_x(x0: f32, w: f32, h: f32, pad: f32) -> *mut c_void {
     let mut p: *mut c_void = null_mut();
     GdipCreatePath(FILL_WINDING, &mut p);
     let bw = w - 2.0 * pad;
     let bh = h - 2.0 * pad;
-    let r = bw.min(bh) * 0.36;
-    GdipAddPathArc(p, pad, pad, 2.0 * r, 2.0 * r, 180.0, 90.0);
-    GdipAddPathArc(p, pad + bw - 2.0 * r, pad, 2.0 * r, 2.0 * r, 270.0, 90.0);
-    GdipAddPathArc(p, pad + bw - 2.0 * r, pad + bh - 2.0 * r, 2.0 * r, 2.0 * r, 0.0, 90.0);
-    GdipAddPathArc(p, pad, pad + bh - 2.0 * r, 2.0 * r, 2.0 * r, 90.0, 90.0);
+    // Slightly tighter top corners than bottom: a mouse is a rounded wedge, not a pill.
+    let rx = bw * 0.5;
+    let rt = bh * 0.30;
+    GdipAddPathArc(p, x0 + pad, pad, 2.0 * rx, 2.0 * rt, 180.0, 90.0);
+    GdipAddPathArc(p, x0 + pad + bw - 2.0 * rx, pad, 2.0 * rx, 2.0 * rt, 270.0, 90.0);
+    let rb = bw * 0.30;
+    GdipAddPathArc(p, x0 + pad + bw - 2.0 * rb, pad + bh - 2.0 * rb, 2.0 * rb, 2.0 * rb, 0.0, 90.0);
+    GdipAddPathArc(p, x0 + pad, pad + bh - 2.0 * rb, 2.0 * rb, 2.0 * rb, 90.0, 90.0);
     GdipClosePathFigure(p);
     p
 }
 
-unsafe fn draw_mouse(g: *mut c_void, w: i32, h: i32, level: i32, low: bool, charging: bool, surface: u32) {
-    let (sr, sg, sb) = unpack(surface);
+
+
+unsafe fn round_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> *mut c_void {
+    let mut p: *mut c_void = null_mut();
+    GdipCreatePath(FILL_WINDING, &mut p);
+    if r <= 0.0 {
+        GdipAddPathRectangle(p, x, y, w, h);
+        GdipClosePathFigure(p);
+        return p;
+    }
+    let r = r.min(w / 2.0).min(h / 2.0);
+    GdipAddPathArc(p, x, y, 2.0 * r, 2.0 * r, 180.0, 90.0);
+    GdipAddPathArc(p, x + w - 2.0 * r, y, 2.0 * r, 2.0 * r, 270.0, 90.0);
+    GdipAddPathArc(p, x + w - 2.0 * r, y + h - 2.0 * r, 2.0 * r, 2.0 * r, 0.0, 90.0);
+    GdipAddPathArc(p, x, y + h - 2.0 * r, 2.0 * r, 2.0 * r, 90.0, 90.0);
+    GdipClosePathFigure(p);
+    p
+}
+
+unsafe fn draw_mouse(g: *mut c_void, w: i32, h: i32, level: i32, low: bool, charging: bool, bg: u32) {
     GdipSetSmoothingMode(g, SM_AA);
     GdipSetPixelOffsetMode(g, POM_HQ);
-    let mut bg: *mut c_void = null_mut();
-    GdipCreateSolidFill(argb(sr, sg, sb), &mut bg);
-    GdipFillRectangleI(g, bg, 0, 0, w, h);
-    GdipDeleteBrush(bg);
 
-    let fw = w as f32;
+    // 1) clear to bg
+    let mut bgbrush: *mut c_void = null_mut();
+    GdipCreateSolidFill(bg, &mut bgbrush);
+    GdipFillRectangle(g, bgbrush, 0.0, 0.0, w as f32, h as f32);
+    GdipDeleteBrush(bgbrush);
+
     let fh = h as f32;
-    let pad = (fw.min(fh) * 0.14).max(2.2);
-    let stroke = (fw.min(fh) / 22.0).max(1.0);
+    let aspect: f32 = 0.70;
+    let fw = (w as f32).min(fh * aspect);
+    let x0 = (w as f32 - fw) / 2.0;
+    let pad = (fh * 0.060).max(2.0);
+    let stroke = (fw / 20.0).clamp(1.4, 1.8);
     let bw = fw - 2.0 * pad;
     let bh = fh - 2.0 * pad;
-    if bw < 7.0 || bh < 13.0 { return; }
-    let body = body_path(fw, fh, pad);
+    if bw < 6.5 || bh < 8.5 { return; }
 
-    if level >= 0 {
-        let iw = bw - 2.0;
-        let ih = bh - 2.0;
-        let it = pad + 1.0;
-        let mut fill = if charging { ih } else { ih * level.clamp(0, 100) as f32 / 100.0 };
-        if low && fill < ih * 0.26 { fill = ih * 0.26; }
-        if fill > 0.5 && iw > 1.0 {
-            let (t, b) = if low { (argb(255, 99, 92), argb(224, 44, 42)) }
-                else if charging { (argb(108, 224, 160), argb(44, 196, 86)) }
-                else { (argb(255, 255, 255), argb(206, 206, 206)) };
-            let y0 = it + ih - fill;
-            let mut grad: *mut c_void = null_mut();
-            GdipCreateLineBrush(&GPF { x: 0.0, y: y0 }, &GPF { x: 0.0, y: y0 + fill.max(2.0) }, t, b, 0, &mut grad);
-            GdipSetClipPath(g, body, COMBINE_INTERSECT);
-            GdipFillRectangle(g, grad, pad + 1.0, y0, iw, fill);
-            GdipResetClip(g);
-            GdipDeleteBrush(grad);
+    let centre = w as f32 / 2.0;
+    let wheel_width = (bw * 0.19).clamp(3.4, 5.4);
+    let wheel_top = pad + bh * 0.13;
+    let wheel_height = bh * 0.21;
+    let wheel = round_path(centre - wheel_width / 2.0, wheel_top, wheel_width, wheel_height, wheel_width / 2.0);
+
+    // Reserve a fixed space for the wheel so the gauge remains readable even at 100%.
+    let inset = pad + stroke + 0.5;
+    let gauge_top = wheel_top + wheel_height + fh * 0.055;
+    let gauge_bottom = fh - inset;
+    if level >= 0 && gauge_bottom > gauge_top {
+        let capacity = gauge_bottom - gauge_top;
+        let fraction = if charging { 1.0 } else { level.clamp(0, 100) as f32 / 100.0 };
+        let height = if low && !charging { (capacity * fraction).max(fh * 0.047) } else { capacity * fraction };
+        let colour = if charging { argb(108, 224, 160) }
+            else if low { argb(255, 81, 77) }
+            else { argb(207, 207, 207) };
+        if height > 0.0 {
+            let inner = body_path_x(x0, fw, fh, inset);
+            let mut fill: *mut c_void = null_mut();
+            if GdipCreateSolidFill(colour, &mut fill) == 0 {
+                if GdipSetClipPath(g, inner, COMBINE_INTERSECT) == 0 {
+                    GdipFillRectangle(g, fill, x0, gauge_bottom - height, fw, height);
+                    GdipResetClip(g);
+                }
+                GdipDeleteBrush(fill);
+            }
+            GdipDeletePath(inner);
         }
     }
 
-    // The crown seam is what makes the silhouette read as a mouse, not a battery.
-    let mut seam: *mut c_void = null_mut();
-    GdipCreatePen1(argb(sr, sg, sb), 1.25, UNIT_PIXEL, &mut seam);
-    GdipDrawLine(g, seam, fw / 2.0, pad + 0.3, fw / 2.0, pad + 9.2);
-    GdipDeletePen(seam);
+    let mut white: *mut c_void = null_mut();
+    GdipCreateSolidFill(argb(255, 255, 255), &mut white);
+    GdipFillPath(g, white, wheel);
+    GdipDeleteBrush(white);
+    GdipDeletePath(wheel);
 
+    let body = body_path_x(x0, fw, fh, pad);
     let mut outline: *mut c_void = null_mut();
-    GdipCreatePen1(argb(248, 248, 248), stroke, UNIT_PIXEL, &mut outline);
+    GdipCreatePen1(argb(240, 240, 240), stroke, UNIT_PIXEL, &mut outline);
     GdipDrawPath(g, outline, body);
     GdipDeletePen(outline);
     GdipDeletePath(body);
 }
 
-unsafe fn render_icon(level: i32, low: bool, charging: bool) -> HICON {
-    let mut bmp: *mut c_void = null_mut();
-    if GdipCreateBitmapFromScan0(16, 16, 0, FORMAT_32BPP_ARGB, null_mut(), &mut bmp) != 0 { return null_mut(); }
-    let mut g: *mut c_void = null_mut();
-    GdipGetImageGraphicsContext(bmp, &mut g);
-    GdipSetSmoothingMode(g, SM_AA);
-    GdipGraphicsClear(g, 0);
-    let pad = 1.6f32;
-    let r = (16.0 - 2.0 * pad) / 2.0;
+unsafe fn icon_bitmap(level: i32, low: bool, charging: bool) -> *mut c_void {
+    let source_size = 48;
     let mut body: *mut c_void = null_mut();
-    GdipCreatePath(FILL_WINDING, &mut body);
-    GdipAddPathArc(body, pad, pad, 2.0 * r, 2.0 * r, 180.0, 180.0);
-    GdipClosePathFigure(body);
-    GdipAddPathArc(body, pad, 16.0 - pad - 2.0 * r, 2.0 * r, 2.0 * r, 0.0, 180.0);
-    GdipClosePathFigure(body);
-
-    let lv = level.clamp(0, 100) as f32;
-    let inner = 16.0 - 2.0 * pad - 3.2;
-    let mut fill = if charging { inner } else { inner * lv / 100.0 };
-    if low && fill < inner * 0.2 { fill = inner * 0.2; }
-    let ink = if low { argb(235, 72, 72) } else if charging { argb(150, 215, 255) } else { argb(255, 255, 255) };
-    if level >= 0 && fill > 0.0 {
-        let mut b: *mut c_void = null_mut();
-        GdipCreateSolidFill(ink, &mut b);
-        GdipSetClipPath(g, body, COMBINE_INTERSECT);
-        GdipFillRectangle(g, b, pad + 1.2, 16.0 - pad - 1.2 - fill, 16.0 - 2.0 * pad - 2.4, fill);
-        GdipResetClip(g);
-        GdipDeleteBrush(b);
+    if GdipCreateBitmapFromScan0(source_size, source_size, 0, FORMAT_32BPP_ARGB, null_mut(), &mut body) != 0 {
+        return null_mut();
     }
-    let mut outline: *mut c_void = null_mut();
-    GdipCreatePen1(argb(255, 255, 255), 1.1, UNIT_PIXEL, &mut outline);
-    GdipDrawPath(g, outline, body);
-    GdipDeletePen(outline);
-    GdipDeletePath(body);
+    let mut g: *mut c_void = null_mut();
+    if GdipGetImageGraphicsContext(body, &mut g) != 0 {
+        GdipDisposeImage(body);
+        return null_mut();
+    }
+    draw_mouse(g, source_size, source_size, level, low, charging, 0);
     GdipDeleteGraphics(g);
+
+    let px = GetSystemMetrics(SM_CXSMICON).clamp(16, 32);
+    let mut bitmap: *mut c_void = null_mut();
+    if GdipCreateBitmapFromScan0(px, px, 0, FORMAT_32BPP_ARGB, null_mut(), &mut bitmap) == 0 {
+        if GdipGetImageGraphicsContext(bitmap, &mut g) == 0 {
+            GdipSetInterpolationMode(g, 7); // HighQualityBicubic
+            GdipSetPixelOffsetMode(g, POM_HQ);
+            GdipDrawImageRectI(g, body, 0, 0, px, px);
+            GdipDeleteGraphics(g);
+        } else {
+            GdipDisposeImage(bitmap);
+            bitmap = null_mut();
+        }
+    }
+    GdipDisposeImage(body);
+    bitmap
+}
+
+unsafe fn render_icon(level: i32, low: bool, charging: bool) -> HICON {
+    let bmp = icon_bitmap(level, low, charging);
+    if bmp.is_null() { return null_mut(); }
     let mut icon: HICON = null_mut();
     GdipCreateHICONFromBitmap(bmp, &mut icon);
     GdipDisposeImage(bmp);
     icon
 }
-
-unsafe fn sample_surface(x: i32, y: i32, fallback: u32) -> u32 {
+#[allow(dead_code)]unsafe fn sample_surface(x: i32, y: i32, fallback: u32) -> u32 {
     let screen = GetDC(null_mut());
     if screen.is_null() { return fallback; }
     let mem = CreateCompatibleDC(screen);
@@ -587,7 +646,16 @@ unsafe fn position(a: &mut APP) {
         let mut nr: RECT = std::mem::zeroed();
         if !notify.is_null() && GetWindowRect(notify, &mut nr) != 0 && nr.right > nr.left {
             let h = (nr.bottom - nr.top).max(40);
-            x = nr.left - OW - 10;
+            // Never sit inside the icon cluster, and never on the overflow chevron either: on this
+            // machine TrayNotifyWnd starts at 1918 with the "^" button at 1918..1954 and SysPager
+            // icons at 1954..2278. The only bare strip is immediately LEFT of TrayNotifyWnd.
+            let mut anchor = nr.left - 4;
+            let pager = FindWindowExW(notify, null_mut(), wide("SysPager").as_ptr(), null());
+            if !pager.is_null() {
+                let mut pr: RECT = std::mem::zeroed();
+                if GetWindowRect(pager, &mut pr) != 0 && pr.right > pr.left { anchor = anchor.min(pr.left - 4); }
+            }
+            x = (anchor - OW).clamp(4, nr.right - OW - 2);
             y = nr.top + (h - OH) / 2;
             found = true;
         }
@@ -653,16 +721,21 @@ unsafe fn paint(a: &APP) {
 
 // ---------------------------------------------------------------- state changes
 
-unsafe fn refresh_icon(a: &mut APP) {
-    let key = format!("{}|{}|{}", if a.have { a.level } else { -1 }, a.low as u8, a.charging as u8);
-    if key == a.icon_key && !a.icon.is_null() { return; }
-    a.icon_key = key;
-    let fresh = render_icon(if a.have { a.level } else { -1 }, a.low, a.charging);
+unsafe fn refresh_icon(a: &mut APP) -> bool {
+    let level = if a.have { a.level } else { -1 };
+    let key = (level, a.low, a.charging);
+    if a.icon_key == Some(key) { return false; }
+    let fresh = render_icon(level, a.low, a.charging);
+    if fresh.is_null() { return false; }
+    a.icon_key = Some(key);
     let old = a.icon;
     a.icon = fresh;
     a.nid.icon = fresh;
-    Shell_NotifyIconW(NIM_MODIFY, &mut a.nid);
-    if !old.is_null() { DestroyIcon(old); }
+    if !old.is_null() {
+        a.retired.push(old);
+        if a.retired.len() > 8 { DestroyIcon(a.retired.remove(0)); }
+    }
+    true
 }
 
 unsafe fn apply(a: &mut APP, r: READING) {
@@ -673,21 +746,26 @@ unsafe fn apply(a: &mut APP, r: READING) {
         a.low = r.low;
         a.charging = r.charging;
         if changed { save(a); }
-        refresh_icon(a);
+        let icon_changed = refresh_icon(a);
         let tip = format!("{} · {}% · {} · {}", r.name, r.level, r.mode, r.state);
-        a.tip = tip.clone();
-        let t = wide(&tip);
-        let n = t.len().min(128);
-        a.nid.tip = [0u16; 128];
-        a.nid.tip[..n].copy_from_slice(&t[..n]);
-        Shell_NotifyIconW(NIM_MODIFY, &mut a.nid);
+        let tip_changed = tip != a.tip;
+        if tip_changed {
+            a.nid.tip = [0u16; 128];
+            for (dst, src) in a.nid.tip[..127].iter_mut().zip(tip.encode_utf16()) { *dst = src; }
+            a.tip.clone_from(&tip);
+        }
+        if icon_changed || tip_changed {
+            Shell_NotifyIconW(NIM_MODIFY, &mut a.nid);
+        }
         log(a, &tip);
     } else {
         log(a, &format!("ERR {}", r.error));
     }
-    InvalidateRect(a.hwnd, null(), 0);
 }
 
+// Borderless / caption-less fullscreen is hidden by the app itself. A maximized window (Dota in
+// borderless-window mode, browsers in F11) covers the screen but is normal desktop use: for those
+// the gauge only needs to sit above the window's lower-left corner, never on top of the game HUD.
 unsafe fn fullscreen() -> bool {
     let fg = GetForegroundWindow();
     if fg.is_null() { return false; }
@@ -698,13 +776,9 @@ unsafe fn fullscreen() -> bool {
     GetClassNameW(fg, cls.as_mut_ptr(), 96);
     let c = String::from_utf16_lossy(&cls[..cls.iter().position(|&x| x == 0).unwrap_or(0)]);
     if ["Progman", "WorkerW", "Shell_TrayWnd", "Windows.UI.Core.CoreWindow"].contains(&c.as_str()) { return false; }
-    // A maximized window has a rect that spills past the monitor too, so it is not fullscreen.
-    if IsZoomed(fg) != 0 { return false; }
-    // Games and F11-style fullscreen drop the caption; a bordered window that merely covers the
-    // screen (some launchers) keeps it and should not hide the gauge.
-    let style = GetWindowLongW(fg, -16) as u32;   // GWL_STYLE
-    let borderless = style & 0x00C0_0000 == 0;    // WS_CAPTION
-    if !borderless { return false; }
+    if IsZoomed(fg) != 0 { return false; }           // maximized != fullscreen
+    let style = GetWindowLongW(fg, -16) as u32;      // GWL_STYLE
+    if style & 0x00C0_0000 != 0 { return false; }    // keeps WS_CAPTION: a normal bordered window
     let mut r: RECT = std::mem::zeroed();
     if GetWindowRect(fg, &mut r) == 0 { return false; }
     let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
@@ -737,10 +811,34 @@ unsafe fn build_menu(a: &mut APP) {
         AppendMenuW(a.menu, flags, id, wide(&format!("刷新间隔 {} 秒", sec)).as_ptr());
     }
     AppendMenuW(a.menu, MF_SEPARATOR, 0, null());
-    AppendMenuW(a.menu, MF_STRING | if a.dock { MF_CHECKED } else { 0 }, ID_DOCK, wide("贴到任务栏").as_ptr());
     AppendMenuW(a.menu, MF_STRING, ID_AUTO, wide("开机启动").as_ptr());
     AppendMenuW(a.menu, MF_SEPARATOR, 0, null());
     AppendMenuW(a.menu, MF_STRING, ID_EXIT, wide("退出").as_ptr());
+}
+
+// Make the gauge the topmost window that is visible at its own screen point. Only doing this when
+// something actually overlaps keeps the 250 ms tick free the rest of the time.
+unsafe fn raise_at(a: &APP) {
+    let mut me: RECT = std::mem::zeroed();
+    if GetWindowRect(a.hwnd, &mut me) == 0 { return; }
+    let mut cover: HWND = null_mut();
+    let mut h = GetTopWindow(null_mut());
+    let mut guard = 0;
+    while !h.is_null() && guard < 400 {
+        if h == a.hwnd || IsWindowVisible(h) != 0 {
+            let mut r: RECT = std::mem::zeroed();
+            if GetWindowRect(h, &mut r) != 0
+                && r.left < me.right && r.right > me.left && r.top < me.bottom && r.bottom > me.top
+            {
+                cover = h;
+                break;
+            }
+        }
+        h = GetWindow(h, GW_HWNDNEXT);
+        guard += 1;
+    }
+    if cover.is_null() { return; }
+    SetWindowPos(a.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 }
 
 unsafe fn start_poll(hwnd: HWND) {
@@ -760,15 +858,10 @@ unsafe fn start_poll(hwnd: HWND) {
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> isize {
     let a = &mut *APP;
     match msg {
-        0x000F => { paint(a); 0 }                       // WM_PAINT
+        0x000F => 0,                                    // WM_PAINT: nothing to paint, tray icon only
         0x0014 => 1,                                    // WM_ERASEBKGND
         0x0113 => {                                     // WM_TIMER
             if wp == T_POLL { start_poll(hwnd); }
-            else if wp == T_TOP {
-                if fullscreen() { ShowWindow(hwnd, SW_HIDE); }
-                else if IsWindowVisible(hwnd) == 0 { position(a); }
-                else { keep_top(a); }
-            }
             0
         }
         WM_DONE => {
@@ -778,7 +871,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: usize, lp: isize) ->
             // The first poll fires 50 ms after start; afterwards honour the chosen interval.
             KillTimer(hwnd, T_POLL);
             SetTimer(hwnd, T_POLL, a.interval * 1000, null());
-            if !a.menu_open && !fullscreen() { EmptyWorkingSet(GetCurrentProcess()); }
+            0
+        }
+        m if a.taskbar_created != 0 && m == a.taskbar_created => {
+            // Explorer restarted: every icon it held is gone, so re-add ours.
+            log(a, "TaskbarCreated: re-adding tray icon");
+            a.nid.hwnd = hwnd;
+            a.nid.icon = a.icon;
+            let added = Shell_NotifyIconW(NIM_ADD, &mut a.nid);
+            a.nid.version = NOTIFYICON_VERSION_4;
+            let ver = Shell_NotifyIconW(NIM_SETVERSION, &mut a.nid);
+            log(a, &format!("re-add NIM_ADD={} NIM_SETVERSION={}", added, ver));
             0
         }
         WM_TRAY => {
@@ -805,7 +908,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: usize, lp: isize) ->
                     KillTimer(hwnd, T_POLL);
                     SetTimer(hwnd, T_POLL, a.interval * 1000, null());
                 }
-                ID_DOCK => { a.dock = !a.dock; position(a); }
                 ID_AUTO => toggle_autostart(),
                 ID_EXIT => { DestroyWindow(hwnd); }
                 _ => {}
@@ -854,12 +956,41 @@ unsafe fn toggle_autostart() {
     RegCloseKey(k);
 }
 
+fn preview(dir: &str) {
+    unsafe {
+        let gi = GpStartupInput { version: 1, callback: null(), suppress_bg: 0, suppress_ext: 0 };
+        let mut gp: usize = 0;
+        if GdiplusStartup(&mut gp, &gi, null_mut()) != 0 { return; }
+        let png = GUID { d1: 0x557C_F406, d2: 0x1A04, d3: 0x11D3, d4: [0x9A, 0x73, 0, 0, 0xF8, 0x1E, 0xF3, 0x2E] };
+        if fs::create_dir_all(dir).is_ok() {
+            for (level, charging, name) in [
+                (8, false, "08_low"), (22, false, "22_low"), (30, false, "30_low"),
+                (31, false, "31"), (45, false, "45"), (78, false, "78"),
+                (100, false, "100"), (22, true, "charging"), (-1, false, "unknown"),
+            ] {
+                let bitmap = icon_bitmap(level, level_is_low(level), charging);
+                if bitmap.is_null() { continue; }
+                let path = wide(&format!("{}\\icon_{}.png", dir, name));
+                GdipSaveImageToFile(bitmap, path.as_ptr(), &png, null());
+                GdipDisposeImage(bitmap);
+            }
+        }
+        GdiplusShutdown(gp);
+    }
+}
+
 fn main() {
     unsafe {
         SetProcessDPIAware();
         let argv: Vec<String> = std::env::args().collect();
         for i in 0..argv.len() {
-            if argv[i] == "--demo" {
+            if argv[i] == "--preview" {
+                // Render the gauge straight into a PNG so the shape can be reviewed without a
+                // running tray, one file per representative battery level.
+                let out = argv.get(i + 1).cloned().unwrap_or_else(|| "preview".to_string());
+                preview(&out);
+                std::process::exit(0);
+            } else if argv[i] == "--demo" {
                 if let Some(v) = argv.get(i + 1).and_then(|s| s.parse::<i32>().ok()) {
                     DEMO_LEVEL.store(v.clamp(0, 100), Ordering::SeqCst);
                     DEMO.store(true, Ordering::SeqCst);
@@ -884,10 +1015,13 @@ fn main() {
             surface: argb(16, 16, 16),
             interval: 10,
             icon: null_mut(),
-            icon_key: String::new(),
+            retired: Vec::new(),
+            icon_key: None,
             tip: String::new(),
             last_log: String::new(),
             menu_open: false,
+            icon_only: false,
+            taskbar_created: 0,
         });
         let gi = GpStartupInput { version: 1, callback: null(), suppress_bg: 0, suppress_ext: 0 };
         if GdiplusStartup(&mut app.gp, &gi, null_mut()) != 0 { std::process::exit(1); }
@@ -911,31 +1045,43 @@ fn main() {
             icon_sm: null_mut(),
         };
         RegisterClassExW(&wc);
+        // A real (if tiny and hidden) top-level window. Shell_NotifyIcon on win10 refuses icons
+        // that belong to message-only/popup hosts: adding one there returns FALSE and the toolbar
+        // button count never moves, which is exactly what happened with WS_POPUP 0x0. So we create
+        // an ordinary overlapped window, let it be shown for one instant, then hide it again.
         let hwnd = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-            cls.as_ptr(), wide("").as_ptr(), WS_POPUP, 0, 0, OW, OH,
+            WS_EX_TOOLWINDOW,
+            cls.as_ptr(), wide("MCHOSE 电量").as_ptr(), 0x00CF0000,
+            -32000, -32000, 160, 60,
             null_mut(), null_mut(), inst, null_mut(),
         );
-        if hwnd.is_null() { std::process::exit(2); }
+        if hwnd.is_null() { log(&mut app, &format!("CreateWindowExW failed err={}", GetLastError())); std::process::exit(2); }
         app.hwnd = hwnd;
+        ShowWindow(hwnd, SW_SHOW);
+        UpdateWindow(hwnd);
+        ShowWindow(hwnd, SW_HIDE);
 
+        // Win10 sometimes refuses the first NIM_ADD and only works after the shell has broadcast
+        // "TaskbarCreated" (logon / explorer restart). Remember the message so the wndproc can
+        // re-add the icon instead of silently staying invisible for the whole session.
+        app.taskbar_created = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
         app.nid.cb = std::mem::size_of::<NID>() as u32;
         app.nid.hwnd = hwnd;
         app.nid.id = 1;
-        app.nid.flags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        app.nid.flags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
         app.nid.callback = WM_TRAY;
-        app.icon = render_icon(if app.have { app.level } else { -1 }, app.low, app.charging);
-        app.nid.icon = app.icon;
+        refresh_icon(&mut app);
         let tip = wide("MCHOSE 电量读取中");
         app.nid.tip[..tip.len()].copy_from_slice(&tip);
-        Shell_NotifyIconW(NIM_ADD, &mut app.nid);
+        // Log the return values: a silent FALSE from NIM_ADD/NIM_SETVERSION is the usual reason the
+        // icon never appears in the tray, and Shell_NotifyIcon gives no error code to inspect.
+        let added = Shell_NotifyIconW(NIM_ADD, &mut app.nid);
         app.nid.version = NOTIFYICON_VERSION_4;
-        Shell_NotifyIconW(NIM_SETVERSION, &mut app.nid);
+        let ver = Shell_NotifyIconW(NIM_SETVERSION, &mut app.nid);
+        log(&mut app, &format!("NIM_ADD={} cb={} NIM_SETVERSION={}", added, std::mem::size_of::<NID>(), ver));
 
-        position(&mut app);
         build_menu(&mut app);
         SetTimer(hwnd, T_POLL, 50, null());
-        SetTimer(hwnd, T_TOP, 250, null());
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
@@ -944,24 +1090,7 @@ fn main() {
         }
         if !app.menu.is_null() { DestroyMenu(app.menu); }
         if !app.icon.is_null() { DestroyIcon(app.icon); }
+        for icon in app.retired { DestroyIcon(icon); }
         GdiplusShutdown(app.gp);
     }
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
